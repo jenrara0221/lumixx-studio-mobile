@@ -1,25 +1,34 @@
 import {normalize,validate,formatTime,parseTime} from './model.js';
 import {transport,mediaTimeMs} from './audio-clock.js';
 import {cueSchedule,frameForMs,lyricLayout,lyricOpacity} from './preview-timing.js';
+import {readAsset,pcmPeaks} from './storage-bytes.js';
 import {unpack} from './zip.js';
 const $=id=>document.getElementById(id), audio=$('audio'), canvas=$('wave'), ctx=canvas.getContext('2d');
 const clock='lumixx-pcm-ms-v1', clone=structuredClone;
 const db=new Promise((resolve,reject)=>{
- const r=indexedDB.open('lumixx-mobile',1);
- r.onupgradeneeded=()=>{r.result.createObjectStore('projects',{keyPath:'id'});r.result.createObjectStore('media');};
- r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);
+ const r=indexedDB.open('lumixx-mobile',2);
+ r.onupgradeneeded=()=>{
+  for(const name of ['projects','media','assetParts','imports'])if(!r.result.objectStoreNames.contains(name))
+   r.result.createObjectStore(name,name==='projects'?{keyPath:'id'}:undefined);
+ };
+ r.onblocked=()=>queueMicrotask(()=>say('請關閉此網站的其他分頁，再開啟本頁以更新資料庫。現有草稿會保留。',true));
+ r.onsuccess=()=>{r.result.onversionchange=()=>r.result.close();resolve(r.result);};r.onerror=()=>reject(r.error);
 });
 async function transact(stores,mode,fn){
  const connection=await db;
  return new Promise((resolve,reject)=>{
-  const tx=connection.transaction(stores,mode), result=fn(tx);
+  const tx=connection.transaction(stores,mode);
+  let result, requestError;
+  tx.onerror=e=>{requestError=e.target.error??requestError;};
+  tx.onabort=()=>reject(requestError??tx.error??Error('儲存交易未完成。'));
+  try{result=fn(tx);}catch(e){tx.abort();reject(e);return;}
   tx.oncomplete=()=>resolve(result?.result);
-  tx.onabort=tx.onerror=()=>reject(tx.error??Error('儲存交易未完成。'));
+
  });
 }
 const get=(store,key)=>transact(store,'readonly',tx=>tx.objectStore(store).get(key));
 const all=()=>transact('projects','readonly',tx=>tx.objectStore('projects').getAll());
-let project, media, urls=[], covers=[], peaks, waveRevision=0, span=[0,1], zoomAnchor=0, drag;
+let project, media, urls=[], busyLibrary=false, repairTarget=null, libraryRender=0, peaks, waveRevision=0, span=[0,1], zoomAnchor=0, drag;
 const video=$('background'),stage=$('stage');
 let backgroundUrl, scheduleRows=[], previewConfig, videoFailed=false;
 let past=[],future=[], frame, lastPosition=0, writeChain=Promise.resolve(), changedRevision=0, storedRevision=0, timer, failed=false;
@@ -38,7 +47,15 @@ function write(){
  const revision=changedRevision,snapshot=clone(project);snapshot.updatedAt=new Date().toISOString();
  writeChain=writeChain.catch(()=>{}).then(async()=>{
   try{
-   await transact('projects','readwrite',tx=>tx.objectStore('projects').put(snapshot));
+   await transact('projects','readwrite',tx=>{
+    const records=tx.objectStore('projects'), r=records.get(snapshot.id);
+    r.onsuccess=()=>{
+     const current=r.result;
+     if(!current){tx.abort();return;}
+     records.put({...current,timeline:snapshot.timeline,selected:snapshot.selected,position:snapshot.position,
+       rate:snapshot.rate,track:snapshot.track,previewMode:snapshot.previewMode,updatedAt:snapshot.updatedAt});
+    };
+   });
    if(project?.id===snapshot.id&&revision===changedRevision){storedRevision=revision;failed=false;project.updatedAt=snapshot.updatedAt;saveStatus('本機已儲存 '+new Date(snapshot.updatedAt).toLocaleTimeString('zh-TW'));}
   }catch(e){
    if(project?.id===snapshot.id){failed=true;saveStatus('本機儲存失敗。請先匯出 JSON。'+(e.name==='QuotaExceededError'?' 裝置空間不足。':''),true);}
@@ -55,107 +72,213 @@ function schedule(edit=true){
 window.addEventListener('pagehide',()=>{if(project){schedule(false);void write();}});
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&project){schedule(false);void write();}});
 window.addEventListener('beforeunload',e=>{if(failed||changedRevision!==storedRevision){e.preventDefault();e.returnValue='';}});
+const roleKeys=['mix','vocal','original','lyrics','background','vocalOriginal','cover'];
+const range=generation=>IDBKeyRange.bound([generation],[generation,[]]);
+function eraseGeneration(tx,generation){if(generation)tx.objectStore('assetParts').delete(range(generation));}
+async function asset(p,role,legacy){
+ if(!p.assets)return role==='cover'?p.cover:legacy?.[role];
+ const info=p.assets[role];
+ if(!info)return null;
+ const parts=[];
+ for(let i=0;i<info.parts;i++){
+  const bytes=await get('assetParts',[p.generation,role,i]);
+  if(!bytes||bytes.byteLength!==Math.min(2*1024**2,info.size-i*2*1024**2))
+   throw Error('儲存的 '+role+' 素材不完整。請從專案卡片修復素材。');
+  parts.push(bytes);
+ }
+ return new Blob(parts,{type:info.type});
+}
+async function coverSource(blob){
+ if(!blob||blob.size>2*1024**2)return null;
+ return new Promise((resolve,reject)=>{
+   const f=new FileReader();f.onload=()=>resolve(f.result);f.onerror=()=>reject(f.error);f.readAsDataURL(blob);
+ });
+}
+const bytesLabel=b=>new Intl.NumberFormat('zh-TW',{maximumFractionDigits:1}).format((b??0)/1024**2)+' MB';
+async function estimate(){try{return await navigator.storage?.estimate?.();}catch{return null;}}
 async function library(){
+ const serial=++libraryRender;
+ const [entries,usage]=await Promise.all([all(),estimate()]);
+ if(serial!==libraryRender||project)return;
  $('library').hidden=false;$('editor').hidden=true;
- covers.forEach(url=>URL.revokeObjectURL(url));covers=[];
- const entries=(await all()).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
+ entries.sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
+ $('storage-usage').textContent=entries.length+' 首歌曲'+(usage?.quota?
+  ' · 網站已用約 '+bytesLabel(usage.usage)+'／'+bytesLabel(usage.quota)+'（瀏覽器估算）':
+  ' · 已記錄素材約 '+bytesLabel(entries.reduce((sum,p)=>sum+Object.values(p.assets??{}).reduce((n,a)=>n+a.size,0),0))+'（舊專案未計入）');
  $('projects').replaceChildren();
  if(!entries.length){const p=document.createElement('p');p.textContent='目前還沒有專案。請匯入桌面版產生的 ZIP。';$('projects').append(p);}
  for(const p of entries){
-  const button=document.createElement('button');button.className='project';
+  const card=document.createElement('article');card.className='project';
+  const button=document.createElement('button');button.className='project-open';
+  const cover=document.createElement('div');cover.className='project-cover';cover.textContent='LumiXX';
+  void asset(p,'cover').then(coverSource).then(src=>{
+   if(!src||!cover.isConnected)return;
+   const img=document.createElement('img');img.alt='';
+   img.onload=()=>{if(cover.isConnected)cover.replaceChildren(img);};
+   img.src=src;
+  }).catch(()=>{});
   const name=document.createElement('strong');name.textContent=p.manifest.title;
   const detail=document.createElement('small'), state=progress(p);
   detail.textContent=p.manifest.artist+' · '+formatTime(p.manifest.durationMs)+' · '+state.confirmed+'／'+state.total+' 句 · '+state.percent+'%';
   const edited=document.createElement('small');edited.textContent=(state.percent===100?'已確認':'校正中')+' · '+new Date(p.updatedAt).toLocaleString('zh-TW');
   const meter=document.createElement('progress');meter.max=100;meter.value=state.percent;meter.setAttribute('aria-label','校正進度');
-  if(p.cover){const img=document.createElement('img');img.src=URL.createObjectURL(p.cover);covers.push(img.src);img.alt='';button.append(img);}
-  button.append(name,detail,meter,edited);button.onclick=()=>open(p).catch(e=>say(e.message,true));$('projects').append(button);
+  button.append(cover,name,detail,meter,edited);button.onclick=()=>open(p).catch(e=>say(e.message+' 如素材無法讀取，可從專案卡片修復；歌詞仍可匯出。',true));
+  const actions=document.createElement('div');actions.className='actions';
+  const repair=document.createElement('button');repair.textContent='修復素材';repair.onclick=()=>{
+   if(busyLibrary||project)return;repairTarget=p;$('import').click();
+  };
+  const remove=document.createElement('button');remove.textContent='刪除專案';remove.onclick=async()=>{
+   if(busyLibrary||project||!confirm('刪除「'+p.manifest.title+'」及這份裝置上的校正草稿？'))return;
+   busyLibrary=true;
+   try{
+    await transact(['projects','media','assetParts'],'readwrite',tx=>{
+     tx.objectStore('projects').delete(p.id);tx.objectStore('media').delete(p.id);eraseGeneration(tx,p.generation);
+    });say('已刪除選取的本機專案。');await library();
+   }catch(e){say('刪除失敗：'+e.message,true);}finally{busyLibrary=false;}
+  };
+  actions.append(repair,remove);card.append(button,actions);$('projects').append(card);
  }
 }
-async function sha(blob){
- return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer())),x=>x.toString(16).padStart(2,'0')).join('');
-}
-function isWav(blob){return blob?.slice(0,12).arrayBuffer().then(bytes=>{const text=new TextDecoder().decode(bytes);return text.startsWith('RIFF')&&text.slice(8)==='WAVE';});}
+async function isWav(blob){if(!blob||blob.size<12)return false;const header=new DataView(await blob.slice(0,12).arrayBuffer());return header.getUint32(0)===0x52494646&&header.getUint32(8)===0x57415645;}
+$('import-normal').onclick=()=>{if(!busyLibrary&&!project){repairTarget=null;$('import').click();}};
 $('import').onchange=async e=>{
- const file=e.target.files[0];e.target.value='';if(!file)return;
+ const file=e.target.files[0], target=repairTarget;e.target.value='';repairTarget=null;
+ if(!file||busyLibrary||project)return;
+ busyLibrary=true;$('import-normal').disabled=true;
+ const generation=crypto.randomUUID();
+ let committed=false;
  try{
   say('正在檢查編輯包…');
   const items=await unpack(file);
-  if(!items['manifest.json']||!items['timeline.json']||!await isWav(items['mix.wav']))throw Error('缺少專案資訊、時間軸或校時用 PCM。');
+  if(!items['manifest.json']||!items['timeline.json']||!await isWav(items['mix.wav'])||!items['lyrics.txt'])
+   throw Error('缺少專案資訊、歌詞、時間軸或校時用 PCM。');
   const manifest=JSON.parse(await items['manifest.json'].text());
   if(manifest.schema!=='lumixx-mobile-package'||manifest.version!==1||manifest.clock!==clock||typeof manifest.projectId!=='string'||
       !Number.isFinite(manifest.durationMs)||manifest.durationMs<=0||typeof manifest.title!=='string'||!/^[a-f0-9]{64}$/.test(manifest.audioHash)||
       !/^[a-f0-9]{64}$/.test(manifest.baseDigest))throw Error('編輯包版本或時間基準不支援。');
-  const original=items['original.mp3']??items['original.wav'];
-  if(!original)throw Error('找不到原始音檔。');
-  if(await sha(original)!==manifest.audioHash)throw Error('歌曲識別碼與原始音檔不符。');
-  const rawTimeline=JSON.parse(await items['timeline.json'].text());
-  if(await sha(new Blob([JSON.stringify(rawTimeline)]))!==manifest.baseDigest)throw Error('原始時間軸驗證失敗。');
-  const background=items['background.mp4']??null;
+  if(target&&(target.manifest.projectId!==manifest.projectId||target.manifest.audioHash!==manifest.audioHash||
+      target.manifest.clock!==manifest.clock||['mixHash','backgroundHash','vocalHash'].some(k=>target.manifest[k]&&target.manifest[k]!==manifest[k])))
+   throw Error('請選擇該專案原本的 ZIP。歌曲或素材基準不符，現有資料未變更。');
+  const raw=JSON.parse(await items['timeline.json'].text());
+  if((await readAsset(new Blob([JSON.stringify(raw)]))).hash!==manifest.baseDigest)throw Error('原始時間軸驗證失敗。');
+  const timeline=normalize(raw), original=items['original.mp3']??items['original.wav'], background=items['background.mp4'];
+  if(!original?.size)throw Error('找不到原始音檔。');
   if(manifest.preview){
-   const cfg=manifest.preview;
-   if(!background||cfg.width!==1920||cfg.height!==1080||cfg.fps!==30||!Number.isInteger(cfg.backgroundFrames)||cfg.backgroundFrames<=0||
-      !Number.isFinite(cfg.backgroundFps)||cfg.backgroundFps<=0||!cfg.typography?.lyric||
-      await sha(background)!==manifest.backgroundHash||await sha(items['mix.wav'])!==manifest.mixHash)
-      throw Error('行動影片背景、音訊或樣式驗證失敗。');
-   if(items['vocal.wav']&&await sha(items['vocal.wav'])!==manifest.vocalHash)throw Error('純人聲 PCM 驗證失敗。');
+   const c=manifest.preview;
+   if(!background?.size||c.width!==1920||c.height!==1080||c.fps!==30||!Number.isInteger(c.backgroundFrames)||c.backgroundFrames<=0||
+      !Number.isFinite(c.backgroundFps)||c.backgroundFps<=0||!c.typography?.lyric||
+      !/^[a-f0-9]{64}$/.test(manifest.backgroundHash)||!/^[a-f0-9]{64}$/.test(manifest.mixHash))
+    throw Error('行動影片背景、音訊或樣式不完整。');
   }
-  const timeline=normalize(rawTimeline);
-  const item={id:crypto.randomUUID(),manifest,timeline,selected:0,position:0,rate:1,track:'mix',
-   cover:Object.entries(items).find(([key])=>key.startsWith('cover.'))?.[1],updatedAt:new Date().toISOString()};
-  const vocal=await isWav(items['vocal.wav'])?items['vocal.wav']:null;
-  await transact(['projects','media'],'readwrite',tx=>{
-   tx.objectStore('projects').add(item);
-   tx.objectStore('media').add({mix:items['mix.wav'],vocal,original,lyrics:items['lyrics.txt'],
-     background,vocalOriginal:items['vocal-original.mp3']??items['vocal-original.wav']},item.id);
+  const vocal=items['vocal.wav'];
+  if((vocal&&!await isWav(vocal))||(vocal&&!manifest.vocalHash)||(manifest.vocalHash&&!vocal))throw Error('純人聲 PCM 不完整。');
+  const incoming={mix:items['mix.wav'],vocal,original,lyrics:items['lyrics.txt'],background,
+   vocalOriginal:items['vocal-original.mp3']??items['vocal-original.wav'],
+   cover:Object.entries(items).find(([key])=>key.startsWith('cover.'))?.[1]};
+  const total=Object.values(incoming).reduce((sum,blob)=>sum+(blob?.size??0),0), usage=await estimate();
+  if(usage?.quota&&Number.isFinite(usage.usage)&&total>usage.quota-usage.usage)
+   throw Error('裝置剩餘空間不足以匯入 '+bytesLabel(total)+'。現有專案與草稿已保留。');
+  await transact('imports','readwrite',tx=>tx.objectStore('imports').add(Date.now(),generation));
+  const digests={original:manifest.audioHash,mix:manifest.mixHash,background:manifest.backgroundHash,vocal:manifest.vocalHash}, assets={};
+  for(const role of roleKeys){
+   const blob=incoming[role];if(!blob)continue;
+   say('正在保存素材 '+(Object.keys(assets).length+1)+'／'+Object.values(incoming).filter(Boolean).length+'…');
+   const info=await readAsset(blob,(bytes,i)=>transact('assetParts','readwrite',tx=>
+    tx.objectStore('assetParts').add(bytes,[generation,role,i])));
+   if(digests[role]&&info.hash!==digests[role])throw Error('素材驗證失敗（'+role+'）。現有專案未變更。');
+   assets[role]=info;
+  }
+  const item={id:generation,manifest,timeline,selected:0,position:0,rate:1,track:'mix',
+   updatedAt:new Date().toISOString()};
+  // A project becomes visible only after all byte records have committed.
+  await transact(['projects','media','assetParts','imports'],'readwrite',tx=>{
+   tx.objectStore('imports').delete(generation);
+   const projects=tx.objectStore('projects');
+   if(!target){projects.add({...item,generation,assets});return;}
+   const r=projects.get(target.id);
+   r.onsuccess=()=>{
+    const latest=r.result;
+    if(!latest||latest.manifest.projectId!==manifest.projectId||latest.manifest.audioHash!==manifest.audioHash){tx.abort();return;}
+    const {cover,...preserved}=latest;
+    projects.put({...preserved,generation,assets});
+    tx.objectStore('media').delete(latest.id);eraseGeneration(tx,latest.generation);
+   };
   });
-  say('已匯入獨立副本。');await library();
- }catch(error){say(error.name==='QuotaExceededError'?'本機空間不足，編輯包未儲存。':error.message,true);}
+  committed=true;say(target?'已修復素材，原有歌詞及校正進度已保留。':'已匯入獨立專案。');await library();
+ }catch(error){
+  if(!committed){
+   await transact(['assetParts','imports'],'readwrite',tx=>{
+    eraseGeneration(tx,generation);tx.objectStore('imports').delete(generation);
+   }).catch(()=>{});
+   say(error.name==='QuotaExceededError'?'本機空間不足，匯入已取消。既有專案已保留。':error.message,true);
+  }else say('已儲存，重新開啟可查看專案。'+error.message,true);
+ }finally{busyLibrary=false;$('import-normal').disabled=false;}
 };
 async function open(p){
- if(project)return;
- const assets=await get('media',p.id);
- if(!assets?.mix)throw Error('找不到本機音訊。請重新匯入備份。');
- project=p;media=assets;past=[];future=[];changedRevision=storedRevision=0;failed=false;lastPosition=0;
- $('title').textContent=p.manifest.title;$('artist').textContent=p.manifest.artist??'';
- $('rate').value=p.rate===1?'1':String(p.rate).replace(/^0/,'');
- $('track-label').hidden=!media.vocal;$('track').value=media.vocal&&p.track==='vocal'?'vocal':'mix';
- $('library').hidden=true;$('editor').hidden=false;
- loadPreview();
- saveStatus('上次儲存 '+new Date(p.updatedAt).toLocaleString('zh-TW'));render();loadTrack($('track').value,p.position,false);
+ if(project||busyLibrary)return;
+ busyLibrary=true;
+ try{
+  say('');
+  const latest=await get('projects',p.id);
+  if(!latest)throw Error('找不到該專案。');
+  p=latest;
+  const legacy=p.assets?null:await get('media',p.id).catch(()=>null);
+  const issues=[], load=async role=>{
+   try{return await asset(p,role,legacy);}
+   catch(e){issues.push(e.message);return null;}
+  };
+  const background=await load('background');
+  const track=p.track==='vocal'&&(p.assets?.vocal||legacy?.vocal)?'vocal':'mix';
+  const sound=await load(track);
+  if(!sound)issues.push('缺少本機音訊。');
+  if(p.manifest.preview&&!background)issues.push('缺少本機背景。');
+  project=p;media={background,vocal:p.assets?.vocal??legacy?.vocal,initial:sound,track,legacy};
+  past=[];future=[];changedRevision=storedRevision=0;failed=false;lastPosition=0;
+  $('title').textContent=p.manifest.title;$('artist').textContent=p.manifest.artist??'';
+  $('rate').value=p.rate===1?'1':String(p.rate).replace(/^0/,'');
+  $('track-label').hidden=!media.vocal;$('track').value=track;
+  $('library').hidden=true;$('editor').hidden=false;
+  loadPreview();
+  saveStatus('上次儲存 '+new Date(p.updatedAt).toLocaleString('zh-TW'));render();
+  await loadTrack(track,p.position,false);
+  if(issues.length)say(issues.join(' ')+' 草稿仍可編輯與匯出。可返回首頁選擇「修復素材」。',true);
+ }finally{busyLibrary=false;}
 }
 $('back').onclick=async()=>{
  player.stop();schedule(false);await write();
  if(failed){say('草稿尚未儲存。請先匯出 JSON。',true);return;}
- project=null;media=null;waveRevision++;video.pause();video.removeAttribute('src');video.load();
+ project=null;media=null;waveRevision++;trackGeneration++;loadingTrack=false;video.pause();video.removeAttribute('src');video.load();
  if(backgroundUrl)URL.revokeObjectURL(backgroundUrl);backgroundUrl=null;audio.removeAttribute('src');audio.load();urls.forEach(url=>URL.revokeObjectURL(url));urls=[];
  await library().catch(e=>say(e.message,true));
 };
 const player=transport(audio,()=>{if(project){paint();syncVideoPlayback();animate();}},e=>say(e.message,true));
-function loadTrack(track,position,keep){
- const blob=media[track];if(!blob)return;
- const url=URL.createObjectURL(blob);urls.push(url);
- zoomAnchor=0;peaks=null;player.load(url,{position,rate:project.rate,keep});
- while(urls.length>1)URL.revokeObjectURL(urls.shift());
- readWave(blob);
+let trackGeneration=0, loadingTrack=false;
+async function loadTrack(track,position,keep){
+ const owner=project, data=media, revision=++trackGeneration;
+ loadingTrack=true;$('track').disabled=true;
+ try{
+  const blob=data.initial&&data.track===track?data.initial:await asset(owner,track,data.legacy);
+  data.initial=null;
+  if(project!==owner||revision!==trackGeneration)return;
+  if(!blob){$('track').value=owner.track;return;}
+  const url=URL.createObjectURL(blob);urls.push(url);
+  zoomAnchor=0;peaks=null;player.load(url,{position,rate:owner.rate,keep});
+  owner.track=track;schedule(false);
+  void readWave(blob);
+ }catch(e){if(project===owner)say(e.message,true);}
+ finally{if(revision===trackGeneration){loadingTrack=false;paint();}}
 }
+audio.addEventListener('loadedmetadata',()=>{
+ const keep=audio.src;
+ urls=urls.filter(url=>{if(url===keep)return true;URL.revokeObjectURL(url);return false;});
+});
 async function readWave(blob){
  const revision=++waveRevision;peaks=null;$('wave-state').textContent='讀取波形…';
- let context;
  try{
-  const AudioContext=window.AudioContext||window.webkitAudioContext;
-  context=new AudioContext();
-  const pcm=await context.decodeAudioData(await blob.arrayBuffer());
-  if(revision!==waveRevision)return;
-  const step=Math.max(128,Math.ceil(pcm.length/36000)), cones=Math.ceil(pcm.length/step);
-  const min=new Float32Array(cones),max=new Float32Array(cones);
-  for(let c=0;c<pcm.numberOfChannels;c++){
-   const values=pcm.getChannelData(c);
-   for(let i=0;i<values.length;i++){const j=Math.floor(i/step);min[j]=Math.min(min[j],values[i]);max[j]=Math.max(max[j],values[i]);}
-  }
-  peaks={min,max,binMs:step*1000/pcm.sampleRate};$('wave-state').textContent='';paint();
+  const result=await pcmPeaks(blob,()=>revision!==waveRevision);
+  if(revision!==waveRevision||!result)return;
+  peaks=result;$('wave-state').textContent='';paint();
  }catch{if(revision===waveRevision)$('wave-state').textContent='波形無法解碼，仍可使用播放進度條。';}
- finally{await context?.close().catch(()=>{});}
 }
 function animate(){
  if(frame||audio.paused||!project)return;
@@ -197,7 +320,7 @@ function paint(){
  if(!project)return;
  $('play').textContent=player.playing?'暫停':'播放';$('play').disabled=!player.ready&&!player.playing;
  $('loop').textContent=player.looping?'取消循環':'循環本句';
- $('track').disabled=!player.ready;
+ $('track').disabled=loadingTrack||!player.ready;
  const ms=audioTime();if(ms===null)return;
  $('clock').textContent=$('tap-clock').textContent=formatTime(ms);
  $('position').max=getDuration()||1;$('position').value=Math.round(ms);
@@ -335,7 +458,7 @@ $('loop').onclick=()=>player.repeat(active());
 $('position').oninput=e=>player.seek(Number(e.target.value));
 $('zoom').onchange=()=>{zoomAnchor=Math.max(0,(audioTime()??0)-(Number($('zoom').value)||0)/3);paint();};
 $('rate').onchange=e=>{project.rate=Number(e.target.value);player.rate(project.rate);schedule(false);};
-$('track').onchange=e=>{const ms=audioTime();if(ms===null){e.target.value=project.track;return;}project.track=e.target.value;schedule(false);loadTrack(project.track,ms,true);};
+$('track').onchange=e=>{const ms=audioTime();if(ms===null){e.target.value=project.track;return;}void loadTrack(e.target.value,ms,true);};
 $('prev').onclick=()=>select(project.selected-1,true);$('next').onclick=()=>select(project.selected+1,true);
 $('only-review').onchange=render;
 $('lyric-text').onchange=e=>{if(!e.target.value.trim()){render();return;}patch({text:e.target.value,needsReview:true});};
@@ -405,4 +528,11 @@ if('serviceWorker'in navigator){
    $('offline').textContent='離線快取已就緒';
  }).catch(()=>$('offline').textContent='離線快取失敗');
 }else $('offline').textContent='此瀏覽器無法建立離線快取';
-library().catch(e=>say('本機資料庫無法開啟。'+e.message,true));
+transact(['imports','assetParts'],'readwrite',tx=>{
+ const cursor=tx.objectStore('imports').openCursor(), cutoff=Date.now()-86400000;
+ cursor.onsuccess=()=>{
+  const item=cursor.result;if(!item)return;
+  if(item.value<cutoff){eraseGeneration(tx,item.key);item.delete();}
+  item.continue();
+ };
+}).catch(()=>{}).then(library).catch(e=>say('本機資料庫無法開啟。'+e.message,true));

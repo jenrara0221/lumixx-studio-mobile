@@ -1,5 +1,5 @@
-const cache='lumixx-mobile-pages-1';
-const files=['./','./index.html','./app.js','./style.css','./model.js','./audio-clock.js','./zip.js','./preview-timing.js','./Montserrat.ttf','./OFL-Montserrat.txt','./manifest.webmanifest','./icon-192.png','./icon-512.png'];
+const cache='lumixx-mobile-pages-2';
+const files=['./','./index.html','./app.js','./storage-bytes.js','./style.css','./model.js','./audio-clock.js','./zip.js','./preview-timing.js','./Montserrat.ttf','./OFL-Montserrat.txt','./manifest.webmanifest','./icon-192.png','./icon-512.png'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(cache).then(c=>c.addAll(files))));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(key=>key.startsWith('lumixx-mobile-')&&key!==cache).map(key=>caches.delete(key)))).then(()=>self.clients.claim())));
 self.addEventListener('fetch',e=>{
