@@ -2,6 +2,7 @@ import {normalize,validate,formatTime,parseTime} from './model.js';
 import {transport,mediaTimeMs} from './audio-clock.js';
 import {cueSchedule,frameForMs,lyricLayout,lyricOpacity} from './preview-timing.js';
 import {readAsset,pcmPeaks} from './storage-bytes.js';
+import {verifiedVocal,checkVisual} from './material-check.js';
 import {unpack} from './zip.js';
 const $=id=>document.getElementById(id), audio=$('audio'), canvas=$('wave'), ctx=canvas.getContext('2d');
 const clock='lumixx-pcm-ms-v1', clone=structuredClone;
@@ -76,12 +77,12 @@ const roleKeys=['mix','vocal','original','lyrics','background','vocalOriginal','
 const range=generation=>IDBKeyRange.bound([generation],[generation,[]]);
 function eraseGeneration(tx,generation){if(generation)tx.objectStore('assetParts').delete(range(generation));}
 async function asset(p,role,legacy){
- if(!p.assets)return role==='cover'?p.cover:legacy?.[role];
- const info=p.assets[role];
+ const info=p.overrides?.[role]??p.assets?.[role];
+ if(!info&&!p.assets)return role==='cover'?p.cover:legacy?.[role];
  if(!info)return null;
  const parts=[];
  for(let i=0;i<info.parts;i++){
-  const bytes=await get('assetParts',[p.generation,role,i]);
+  const bytes=await get('assetParts',[info.generation??p.generation,role,i]);
   if(!bytes||bytes.byteLength!==Math.min(2*1024**2,info.size-i*2*1024**2))
    throw Error('儲存的 '+role+' 素材不完整。請從專案卡片修復素材。');
   parts.push(bytes);
@@ -133,6 +134,7 @@ async function library(){
    try{
     await transact(['projects','media','assetParts'],'readwrite',tx=>{
      tx.objectStore('projects').delete(p.id);tx.objectStore('media').delete(p.id);eraseGeneration(tx,p.generation);
+     for(const data of Object.values(p.overrides??{}))eraseGeneration(tx,data.generation);
     });say('已刪除選取的本機專案。');await library();
    }catch(e){say('刪除失敗：'+e.message,true);}finally{busyLibrary=false;}
   };
@@ -228,11 +230,11 @@ async function open(p){
    catch(e){issues.push(e.message);return null;}
   };
   const background=await load('background');
-  const track=p.track==='vocal'&&(p.assets?.vocal||legacy?.vocal)?'vocal':'mix';
+  const track=p.track==='vocal'&&(p.overrides?.vocal||p.assets?.vocal||legacy?.vocal)?'vocal':'mix';
   const sound=await load(track);
   if(!sound)issues.push('缺少本機音訊。');
   if(p.manifest.preview&&!background)issues.push('缺少本機背景。');
-  project=p;media={background,vocal:p.assets?.vocal??legacy?.vocal,initial:sound,track,legacy};
+  project=p;media={background,vocal:p.overrides?.vocal??p.assets?.vocal??legacy?.vocal,initial:sound,track,legacy};
   past=[];future=[];changedRevision=storedRevision=0;failed=false;lastPosition=0;
   $('title').textContent=p.manifest.title;$('artist').textContent=p.manifest.artist??'';
   $('rate').value=p.rate===1?'1':String(p.rate).replace(/^0/,'');
@@ -245,6 +247,7 @@ async function open(p){
  }finally{busyLibrary=false;}
 }
 $('back').onclick=async()=>{
+ if(materialBusy)return;
  player.stop();schedule(false);await write();
  if(failed){say('草稿尚未儲存。請先匯出 JSON。',true);return;}
  project=null;media=null;waveRevision++;trackGeneration++;loadingTrack=false;video.pause();video.removeAttribute('src');video.load();
@@ -346,6 +349,7 @@ function loadPreview(){
  projectStyle($('brand-title'),typography.title,['fontSize','fontWeight','letterSpacing','lineHeight','marginTop']);
  $('brand-artist').textContent=branding.artist??'';$('brand-title').textContent=branding.title??'';
  videoFailed=false;video.muted=true;
+ if(backgroundUrl){video.pause();video.removeAttribute('src');video.load();URL.revokeObjectURL(backgroundUrl);}
  backgroundUrl=media.background?URL.createObjectURL(media.background):null;
  $('preview-mode').options[0].disabled=!backgroundUrl;
  $('preview-mode').value=backgroundUrl&&project.previewMode!=='text'?'video':'text';
@@ -381,8 +385,8 @@ function paintPreview(ms){
  const row=scheduleRows.find(r=>frame>=r.start&&frame<r.end+r.tail);
  lyric.textContent=row?.cue.text??'';
  lyric.style.opacity=row?lyricOpacity(frame-row.start,row.end-row.start,row.tail,typography.fadeSeconds,fps):0;
- if(video.hidden||videoFailed||video.readyState<1||video.seeking||!Number.isFinite(video.duration)||!backgroundFps)return;
- const cycle=Math.max(1,Math.round(backgroundFrames*fps/backgroundFps));
+ if(video.hidden||videoFailed||video.readyState<1||video.seeking||!Number.isFinite(video.duration)||(!backgroundFps&&!project.overrides?.background))return;
+ const cycle=Math.max(1,Math.round(project.overrides?.background?video.duration*fps:backgroundFrames*fps/backgroundFps));
  const target=(frame%cycle)/fps;
  if(Math.abs(video.currentTime-target)>(audio.paused?.012:.085))video.currentTime=Math.min(target,video.duration-.001);
 }
@@ -516,6 +520,77 @@ $('quick').onchange=e=>{$('tap-end').disabled=e.target.checked;};
 $('tap-start').onclick=()=>capture('startMs','tap');$('tap-end').onclick=()=>capture('endMs','tap');
 $('tap-replay').onclick=()=>{const cue=active();if(!cue)return;player.seek(Math.max(0,(cue.startMs??audioTime()??0)-500));if(!player.playing)player.toggle();};
 $('tap-skip').onclick=()=>{player.clearLoop();select(project.selected+1);};
+let materialBusy=false;
+$('materials').onclick=()=>{$('material-status').textContent='';$('material-view').showModal();};
+$('material-close').onclick=()=>{if(!materialBusy)$('material-view').close();};
+$('material-view').oncancel=e=>{if(materialBusy)e.preventDefault();};
+for(const role of ['vocal','background','cover'])$('material-'+role).onchange=async e=>{
+ const file=e.target.files[0];e.target.value='';
+ if(!file||!project||materialBusy)return;
+ const limits={vocal:64,background:256,cover:2}, filters={vocal:/\.(wav|mp3)$/i,background:/\.mp4$/i,cover:/\.(png|jpe?g|webp)$/i};
+ const status=$('material-status');
+ if(!file.size||file.size>limits[role]*1024**2||!filters[role].test(file.name)){
+  status.textContent='檔案格式或大小不符（上限 '+limits[role]+' MB）。';return;
+ }
+ const owner=project, generation=crypto.randomUUID(), position=audioTime()??project.position;
+ let committed=false;
+ materialBusy=true;
+ for(const input of $('material-view').querySelectorAll('input,button'))input.disabled=true;
+ try{
+  status.textContent='正在驗證素材…';
+  const types={mp3:'audio/mpeg',wav:'audio/wav',mp4:'video/mp4',png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp'};
+  const source=file.slice(0,file.size,types[file.name.split('.').at(-1).toLowerCase()]);
+  const blobs={};let alignment;
+  if(role==='vocal'){
+   const mix=await asset(owner,'mix',media.legacy);
+   if(!mix)throw Error('請先修復完整歌曲素材，才能檢查純人聲的時間基準。');
+   alignment=await verifiedVocal(source,mix);
+   blobs.vocal=alignment.vocal;blobs.vocalOriginal=source;
+  }else{await checkVisual(source,role);blobs[role]=source;}
+  const usage=await estimate(),total=Object.values(blobs).reduce((sum,b)=>sum+b.size,0);
+  if(usage?.quota&&Number.isFinite(usage.usage)&&total>usage.quota-usage.usage)
+   throw Error('裝置空間不足，未變更素材。');
+  await transact('imports','readwrite',tx=>tx.objectStore('imports').add(Date.now(),generation));
+  status.textContent='正在儲存素材…';
+  const updates={};
+  for(const [key,blob] of Object.entries(blobs)){
+   const info=await readAsset(blob,(bytes,i)=>transact('assetParts','readwrite',tx=>
+    tx.objectStore('assetParts').add(bytes,[generation,key,i])));
+   updates[key]={...info,generation};
+  }
+  await transact(['projects','assetParts','imports'],'readwrite',tx=>{
+   const records=tx.objectStore('projects'), r=records.get(owner.id);
+   r.onsuccess=()=>{
+    const current=r.result;
+    if(!current){tx.abort();return;}
+    const overrides={...current.overrides,...updates};
+    records.put({...current,overrides});
+    for(const key of Object.keys(updates)){
+     const old=current.overrides?.[key]?.generation;
+     if(old&&!Object.values(overrides).some(x=>x.generation===old))eraseGeneration(tx,old);
+    }
+    tx.objectStore('imports').delete(generation);
+   };
+  });
+  committed=true;
+  owner.overrides={...owner.overrides,...updates};
+  if(role==='background'){
+   media.background=await asset(owner,'background');loadPreview();
+  }else if(role==='vocal'){
+   media.vocal=updates.vocal;$('track-label').hidden=false;
+   if(owner.track==='vocal')await loadTrack('vocal',position,true);
+  }
+  status.textContent=alignment?'純人聲已更新。比對 '+alignment.fits+' 段，時間偏差 '+alignment.offset+' ms，已對齊歌曲時間。':'素材已更新，歌詞及樣式已保留。';
+ }catch(error){
+  if(!committed)await transact(['assetParts','imports'],'readwrite',tx=>{
+   eraseGeneration(tx,generation);tx.objectStore('imports').delete(generation);
+  }).catch(()=>{});
+  status.textContent=committed?'素材已儲存。請重新開啟此專案。':error.name==='QuotaExceededError'?'裝置空間不足，未變更素材。':error.message;
+ }finally{
+  materialBusy=false;
+  for(const input of $('material-view').querySelectorAll('input,button'))input.disabled=false;
+ }
+};
 $('export').onclick=()=>{
  const {projectId,baseVersion,baseDigest,audioHash,variant}=project.manifest;
  const mobileExchange={schema:'lumixx-mobile-result',version:1,clock,projectId,baseVersion,baseDigest,audioHash,variant};
