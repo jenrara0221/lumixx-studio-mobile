@@ -64,3 +64,24 @@ export function previewSchedule(doc) {
   });
 }
 
+export function cueList(captions, chronological){
+  const rows=captions.map((cue,index)=>({cue,index,timed:Number.isFinite(cue.startMs)&&cue.endMs>cue.startMs}));
+  return chronological?rows.sort((a,b)=>Number(b.timed)-Number(a.timed)||
+    (a.timed?a.cue.startMs-b.cue.startMs:0)||a.index-b.index):rows;
+}
+
+// Follow playback within the list without moving keyboard focus or changing the edited cue.
+export function followCue(root,index,playing){
+  const next=index==null?null:root.querySelector('[data-cue-index="'+index+'"]');
+  const previous=root.querySelector('[data-playing]');
+  if(previous===next)return;
+  previous?.removeAttribute('data-playing');
+  if(!next)return;
+  next.setAttribute('data-playing','');
+  if(playing){
+    const pane=root.getBoundingClientRect(),row=next.getBoundingClientRect();
+    if(row.top<pane.top)root.scrollTop+=row.top-pane.top;
+    else if(row.bottom>pane.bottom)root.scrollTop+=row.bottom-pane.bottom;
+  }
+}
+

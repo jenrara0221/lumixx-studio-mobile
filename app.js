@@ -1,4 +1,4 @@
-import {normalize,validate,formatTime,parseTime} from './model.js';
+import {normalize,validate,formatTime,parseTime,cueList,followCue} from './model.js';
 import {transport,mediaTimeMs} from './audio-clock.js';
 import {cueSchedule,frameForMs,lyricLayout,lyricOpacity} from './preview-timing.js';
 import {readAsset,pcmPeaks} from './storage-bytes.js';
@@ -383,6 +383,7 @@ function paintPreview(ms){
  const {fps,typography,backgroundFps,backgroundFrames}=previewConfig;
  const frame=frameForMs(ms,fps), lyric=$('stage-lyric');
  const row=scheduleRows.find(r=>frame>=r.start&&frame<r.end+r.tail);
+ followCue($('cues'),row?project.timeline.captions.indexOf(row.cue):null,!audio.paused);
  lyric.textContent=row?.cue.text??'';
  lyric.style.opacity=row?lyricOpacity(frame-row.start,row.end-row.start,row.tail,typography.fadeSeconds,fps):0;
  if(video.hidden||videoFailed||video.readyState<1||video.seeking||!Number.isFinite(video.duration)||(!backgroundFps&&!project.overrides?.background))return;
@@ -399,12 +400,18 @@ function render(){
  const cues=project.timeline.captions, cue=active();
  const issues=validate(project.timeline,getDuration());
  scheduleRows=cueSchedule(project.timeline,30,previewConfig.typography.fadeSeconds,Math.ceil(getDuration()*30/1000));
- $('cues').replaceChildren(...cues.flatMap((c,i)=>{
+ const chronological=$('cue-order').value==='time';
+ let heading=false;
+ $('cues').replaceChildren(...cueList(cues,chronological).flatMap(({cue:c,index:i,timed})=>{
   if($('only-review').checked&&c.needsReview===false&&!issues.has(i))return [];
   const button=document.createElement('button'),text=document.createElement('span'),badge=document.createElement('small');
   button.className='cue';button.setAttribute('aria-current',String(i===project.selected));text.textContent=c.text;
+  button.dataset.cueIndex=i;
   badge.textContent=formatTime(c.startMs)+'–'+formatTime(c.endMs)+' · '+(issues.has(i)?'時間異常':c.needsReview===false?'已確認':'待確認');
-  button.append(text,badge);button.onclick=()=>select(i,true);return [button];
+  button.append(text,badge);button.onclick=()=>select(i,true);
+  if(!chronological||timed||heading)return [button];
+  heading=true;const label=document.createElement('h3');label.className='cue-group';label.textContent='未對時';
+  return [label,button];
  }));
  $('lyric-text').value=cue?.text??'';for(const key of ['startMs','endMs'])$(key).value=Number.isFinite(cue?.[key])?formatTime(cue[key]):'';
  $('confirmed').checked=cue?.needsReview===false;$('display').checked=Boolean(cue?.display);
@@ -465,6 +472,7 @@ $('rate').onchange=e=>{project.rate=Number(e.target.value);player.rate(project.r
 $('track').onchange=e=>{const ms=audioTime();if(ms===null){e.target.value=project.track;return;}void loadTrack(e.target.value,ms,true);};
 $('prev').onclick=()=>select(project.selected-1,true);$('next').onclick=()=>select(project.selected+1,true);
 $('only-review').onchange=render;
+$('cue-order').onchange=render;
 $('lyric-text').onchange=e=>{if(!e.target.value.trim()){render();return;}patch({text:e.target.value,needsReview:true});};
 $('confirmed').onchange=e=>{
  if(e.target.checked&&(validate(project.timeline,getDuration()).has(project.selected)||!Number.isFinite(active()?.startMs)||!Number.isFinite(active()?.endMs))){

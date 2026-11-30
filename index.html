@@ -10,7 +10,7 @@
 <div id="preview" class="preview" aria-label="16:9 影片及字幕預覽"><div id="stage">
 <video id="background" muted playsinline preload="auto"></video><div id="brand"><div id="brand-artist"></div><div id="brand-title"></div></div>
 <div id="lyric-fill"><div id="stage-lyric"></div></div></div></div><p id="video-status" role="status"></p></section>
-<div class="edit-column"><section class="panel list-pane"><div class="actions"><h2>歌詞</h2><button id="add">新增</button><label><input id="only-review" type="checkbox">只看待確認</label></div><div id="cues"></div></section>
+<div class="edit-column"><section class="panel list-pane"><div class="actions"><h2>歌詞</h2><button id="add">新增</button><label><input id="only-review" type="checkbox">只看待確認</label><label>列表排序 <select id="cue-order"><option value="time">時間順序</option><option value="original">原始歌詞順序</option></select></label></div><div id="cues"></div></section>
 <section class="panel inspector"><div class="actions"><button id="prev">上一句</button><button id="next">下一句</button><button id="loop">循環本句</button></div>
 
 <label for="lyric-text">歌詞文字</label><textarea id="lyric-text" rows="2"></textarea>
@@ -25,3 +25,6 @@
 <p><label>專案縮圖（PNG／JPEG／WebP） <input type="file" id="material-cover" accept=".png,.jpg,.jpeg,.webp"></label></p>
 <p id="material-status" role="status"></p></dialog>
 <dialog id="tap-view"><div class="tap-head"><div><h2>即時打點</h2><output id="tap-clock"></output></div><button id="tap-close">返回編輯</button></div><label><input id="quick" type="checkbox"> 快速打點（只記開始）</label><progress id="tap-progress" max="100"></progress><p id="tap-count"></p><div class="tap-lyrics"><p id="tap-prev"></p><strong id="tap-current"></strong><p id="tap-next"></p></div><div class="tap-actions"><button class="primary" id="tap-start">記錄開始時間</button><button class="primary" id="tap-end">記錄結束時間</button><button id="tap-replay">重新播放</button><button id="tap-skip">跳過本句</button><button id="tap-undo">復原上一次打點</button><button id="tap-play">暫停／繼續</button></div><p id="tap-message" role="status"></p></dialog><script type="module" src="./app.js"></script></body></html>
+
+
+
